@@ -1,0 +1,84 @@
+name: Build Geode Mod
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+        - name: Windows
+          os: windows-latest
+        - name: macOS
+          os: macos-latest
+        - name: iOS
+          os: macos-latest
+          target: iOS
+        - name: Android32
+          os: ubuntu-latest
+          target: Android32
+        - name: Android64
+          os: ubuntu-latest
+          target: Android64
+
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the mod folder
+        id: find
+        shell: bash
+        run: |
+          # If a project zip was uploaded, build only that. With several zips,
+          # the one with the highest version wins.
+          shopt -s nullglob
+          best=""
+          for zip in object-physics*.zip; do
+            out="_zips/$((++n))"
+            mkdir -p "$out"
+            unzip -qo "$zip" -d "$out" || 7z x -y "-o$out" "$zip"
+            file=$(find "$out" -name mod.json | head -n 1)
+            if [ -z "$file" ]; then continue; fi
+            version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$file" | head -n 1)
+            best=$(printf '%s\n' "$best" "$version $(dirname "$file")" | sort -V | tail -n 1)
+          done
+          dir="${best#* }"
+          if [ -z "$dir" ]; then
+            file=$(find . -name mod.json -not -path "./.git/*" | head -n 1)
+            if [ -z "$file" ]; then echo "No object-physics.zip or mod.json was uploaded"; exit 1; fi
+            dir=$(dirname "$file")
+          fi
+          echo "Building from: $dir"
+          grep -h '"version"' "$dir/mod.json"
+          grep -h 'CODE_VERSION =' "$dir/src/main.cpp" || echo "This main.cpp is older than v1.0.3"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Build the mod
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          combine: true
+          path: ${{ steps.find.outputs.dir }}
+          target: ${{ matrix.config.target }}
+
+  package:
+    name: Package builds
+    runs-on: ubuntu-latest
+    needs: ['build']
+    # Still package the platforms that worked if one of them fails.
+    if: ${{ !cancelled() }}
+
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Build Output
+          path: ${{ steps.build.outputs.build-output }}
