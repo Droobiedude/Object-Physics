@@ -186,18 +186,56 @@ Result<std::string> applyPhysics(EditorUI* ui, phys::Settings settings) {
 }
 
 class $modify(PhysicsEditorUI, EditorUI) {
-    // Runs while the editor fills its Edit tab, so this adds one more button.
-    void createMoveMenu() {
-        EditorUI::createMoveMenu();
+    bool init(LevelEditorLayer* editorLayer) {
+        if (!EditorUI::init(editorLayer)) return false;
 
-        auto icon = CCSprite::create("button.png"_spr);
-        auto sprite = EditorButtonSprite::create(icon, EditorBaseColor::LightBlue);
+        // The button gets its own menu instead of a place in the Edit tab. In
+        // 2.209 the Edit tab has two layouts (normal and D-pad), and buttons
+        // added to the normal one don't show up in the other.
+        auto sprite = EditorButtonSprite::create(CCSprite::create("button.png"_spr), EditorBaseColor::LightBlue);
         auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(PhysicsEditorUI::onObjectPhysics));
         button->setID("object-physics-button"_spr);
+        button->setPosition({ 0.f, 0.f });
 
-        m_editButtonBar->m_buttonArray->addObject(button);
-        auto gm = GameManager::get();
-        m_editButtonBar->reloadItems(gm->getIntGameVariable(GameVar::EditorButtonsPerRow), gm->getIntGameVariable(GameVar::EditorButtonRows));
+        auto menu = CCMenu::create();
+        menu->setID("physics-menu"_spr);
+        menu->setContentSize({ 0.f, 0.f });
+        menu->addChild(button);
+        this->addChild(menu, 10);
+        this->placePhysicsMenu();
+
+        // Other mods may still move the buttons around, so place it again
+        // once everything has been set up.
+        Loader::get()->queueInMainThread([self = Ref<EditorUI>(this)] {
+            static_cast<PhysicsEditorUI*>(self.data())->placePhysicsMenu();
+        });
+        log::info("Added the Object Physics button");
+        return true;
+    }
+
+    // Just left of the copy / paste / edit buttons on the right side.
+    void placePhysicsMenu() {
+        auto menu = this->getChildByID("physics-menu"_spr);
+        if (!menu) return;
+        auto const win = CCDirector::get()->getWinSize();
+        CCPoint pos { win.width - 150.f, win.height - 70.f };
+        float left = win.width, top = 0.f;
+        for (CCNode* node : std::initializer_list<CCNode*> { m_copyPasteBtn, m_copyBtn, m_pasteBtn, m_editObjectBtn, m_deselectBtn }) {
+            if (!node || !node->getParent()) continue;
+            auto const at = this->convertToNodeSpace(node->getParent()->convertToWorldSpace(node->getPosition()));
+            left = std::min(left, at.x);
+            top = std::max(top, at.y);
+        }
+        // Only trust the result if it is somewhere sensible on the right half.
+        if (left > win.width / 2 && left < win.width && top > win.height / 3 && top < win.height) {
+            pos = CCPoint(left - 42.f, top);
+        }
+        menu->setPosition(pos);
+    }
+
+    void showUI(bool show) {
+        EditorUI::showUI(show);
+        if (auto menu = this->getChildByID("physics-menu"_spr)) menu->setVisible(show);
     }
 
     void onObjectPhysics(CCObject*) {
