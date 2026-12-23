@@ -1,0 +1,211 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/EditorUI.hpp>
+#include <unordered_set>
+#include "PhysicsPopup.hpp"
+
+using namespace geode::prelude;
+
+static bool isSolid(GameObject* obj) {
+    switch (obj->m_objectType) {
+        case GameObjectType::Solid:
+        case GameObjectType::Slope:
+        case GameObjectType::Breakable:
+            return !obj->m_isNoTouch;
+        default:
+            return false;
+    }
+}
+
+// Editor positions are shifted compared to the positions in level data (that is
+// where the ground sits at y = 0). Read the shift from an object's own save data.
+static CCPoint findOffset(GameObject* obj, LevelEditorLayer* layer) {
+    CCPoint saved = obj->getPosition() - ccp(0.f, 90.f);
+    std::string const data = obj->getSaveString(layer);
+    auto const parts = utils::string::split(data, ",");
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        if (parts[i] == "2") saved.x = numFromString<float>(parts[i + 1]).unwrapOr(saved.x);
+        else if (parts[i] == "3") saved.y = numFromString<float>(parts[i + 1]).unwrapOr(saved.y);
+    }
+    return obj->getPosition() - saved;
+}
+
+static phys::Rect rectOf(GameObject* obj, CCPoint offset) {
+    CCRect r = obj->getObjectRect();
+    if (r.size.width < 1.f || r.size.height < 1.f) {
+        // Decoration has no hitbox: treat it as one block.
+        auto const pos = obj->getPosition();
+        r = CCRect(pos.x - 15.f, pos.y - 15.f, 30.f, 30.f);
+    }
+    return {
+        r.getMinX() - offset.x, r.getMinY() - offset.y,
+        r.getMaxX() - offset.x, r.getMaxY() - offset.y
+    };
+}
+
+struct Body {
+    std::vector<GameObject*> objects;
+    phys::Rect rect;
+    phys::Motion motion;
+    phys::BodyGroups groups;
+};
+
+Result<std::string> applyPhysics(EditorUI* ui, phys::Settings settings) {
+    constexpr size_t MAX_BODIES = 50;
+    auto layer = ui->m_editorLayer;
+
+    // 1. Turn the selection into bodies.
+    std::unordered_set<GameObject*> selected;
+    std::vector<Body> bodies;
+    CCPoint offset;
+    for (auto obj : CCArrayExt<GameObject*>(ui->getSelectedObjects())) {
+        if (obj->m_isTrigger) continue;
+        if (obj->m_groupCount >= 10) {
+            return Err("One of the selected objects already has <cy>10 groups</c>, so it can't get another one.");
+        }
+        if (selected.empty()) offset = findOffset(obj, layer);
+        selected.insert(obj);
+        auto const rect = rectOf(obj, offset);
+        if (settings.separate || bodies.empty()) {
+            bodies.push_back({ { obj }, rect, {}, {} });
+        }
+        else {
+            bodies[0].objects.push_back(obj);
+            bodies[0].rect.merge(rect);
+        }
+    }
+    if (bodies.empty()) return Err("Select some <cy>objects</c> first (triggers don't count).");
+    if (bodies.size() > MAX_BODIES) {
+        return Err("That is {} separate objects, the limit is {}.\nSelect fewer, or turn off <cy>Each object separately</c>.", bodies.size(), MAX_BODIES);
+    }
+    if (settings.start == phys::Start::Spawned && (settings.spawnGroup < 1 || settings.spawnGroup > 9999)) {
+        return Err("Type a <cy>Spawn group</c> from 1 to 9999.");
+    }
+
+    // 2. Everything solid that isn't selected can be landed on.
+    phys::World world;
+    for (auto obj : CCArrayExt<GameObject*>(layer->m_objects)) {
+        if (isSolid(obj) && !selected.contains(obj)) world.add(rectOf(obj, offset));
+    }
+
+    // 3. Simulate, starting with the objects that land first, so that the
+    //    others can come to rest on top of them.
+    auto const dir = settings.direction;
+    std::stable_sort(bodies.begin(), bodies.end(), [dir](Body const& a, Body const& b) {
+        switch (dir) {
+            case phys::Direction::Up: return a.rect.maxY > b.rect.maxY;
+            case phys::Direction::Left: return a.rect.minX < b.rect.minX;
+            case phys::Direction::Right: return a.rect.maxX > b.rect.maxX;
+            default: return a.rect.minY < b.rect.minY;
+        }
+    });
+    size_t moving = 0, unsettled = 0;
+    for (auto& body : bodies) {
+        body.motion = phys::simulate(body.rect, world, settings);
+        world.add(body.rect.moved({ double(body.motion.totalX), double(body.motion.totalY) }));
+        if (!body.motion.segments.empty()) moving++;
+        if (!body.motion.settled) unsettled++;
+    }
+    if (!moving && settings.effect == phys::PlayerEffect::None) {
+        return Err("Nothing would move: the objects are already <cy>resting</c> on something.\nLift them up, give them a speed, or pick another direction.");
+    }
+
+    // 4. Reserve group IDs and collision block IDs before changing anything.
+    std::unordered_set<int> usedGroups { settings.spawnGroup }, usedBlocks;
+    bool outOfIDs = false;
+    auto newGroup = [&] {
+        int const id = layer->getNextFreeGroupID(usedGroups);
+        if (id < 1 || id > 9999 || !usedGroups.insert(id).second) outOfIDs = true;
+        return id;
+    };
+    auto newBlock = [&] {
+        int const id = layer->getNextFreeBlockID(usedBlocks);
+        if (id < 1 || id > 9999 || !usedBlocks.insert(id).second) outOfIDs = true;
+        return id;
+    };
+    bool const sensor = settings.start == phys::Start::JumpedOn || settings.start == phys::Start::Touched;
+    for (auto& body : bodies) {
+        bool const moves = !body.motion.segments.empty();
+        if (!moves && settings.effect == phys::PlayerEffect::None) continue;
+        auto& g = body.groups;
+        g.body = newGroup();
+        if (moves) {
+            g.chain = newGroup();
+            for (size_t i = 0; i < body.motion.segments.size(); i++) g.segments.push_back(newGroup());
+            if (settings.returnAfter > 0) g.back = newGroup();
+            if (sensor) { g.sensor = newGroup(); g.sensorBlock = newBlock(); }
+        }
+        if (settings.effect == phys::PlayerEffect::Sink) {
+            g.sinkIn = newGroup();
+            g.sinkOut = newGroup();
+            g.sinkBlock = newBlock();
+        }
+        if (outOfIDs) return Err("This level has run out of free <cy>group</c> or <cy>block IDs</c>.");
+    }
+
+    // 5. Find empty space for the triggers, above everything nearby.
+    double minX = 1e9, maxX = -1e9;
+    for (auto const& body : bodies) {
+        minX = std::min(minX, body.rect.minX - (settings.lead + 1) * phys::BLOCK);
+        maxX = std::max(maxX, body.rect.minX + (body.motion.segments.size() + 4) * phys::BLOCK);
+    }
+    double top = 300;
+    for (auto obj : CCArrayExt<GameObject*>(layer->m_objects)) {
+        double const x = obj->getPositionX() - offset.x;
+        if (x < 30 || (x >= minX && x <= maxX)) top = std::max<double>(top, obj->getPositionY() - offset.y);
+    }
+    double row = (std::floor(top / 30) + 3) * 30 + 15;
+
+    // 6. Write the triggers.
+    phys::TriggerWriter writer(std::max<int>(0, layer->m_currentLayer));
+    for (auto const& body : bodies) {
+        if (!body.groups.body) continue;
+        phys::writeTriggers(writer, body.rect, body.motion, settings, body.groups, row);
+        row += phys::ROW_HEIGHT;
+    }
+
+    // 7. Put the objects in their groups, then create the triggers.
+    for (auto const& body : bodies) {
+        int const id = body.groups.body;
+        if (!id) continue;
+        for (auto obj : body.objects) {
+            obj->addToGroup(id);
+            // The editor's playtest uses its own list of group members.
+            auto members = layer->getGroup(id);
+            if (!members || !members->containsObject(obj)) layer->addToGroup(obj, id, false);
+        }
+    }
+    auto created = ui->pasteObjects(writer.str(), false, false);
+    ui->updateButtons();
+    if (!created || created->count() == 0) {
+        return Err("The game refused to create the triggers. The level may be at its <cy>object limit</c>.");
+    }
+
+    auto text = fmt::format("Added {} triggers for {} object{}", writer.count(), selected.size(), selected.size() == 1 ? "" : "s");
+    if (unsettled) text += fmt::format("\n{} still moving at max time", unsettled);
+    return Ok(text);
+}
+
+class $modify(PhysicsEditorUI, EditorUI) {
+    // Runs while the editor fills its Edit tab, so this adds one more button.
+    void createMoveMenu() {
+        EditorUI::createMoveMenu();
+
+        auto icon = CCSprite::create("button.png"_spr);
+        auto sprite = EditorButtonSprite::create(icon, EditorBaseColor::LightBlue);
+        auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(PhysicsEditorUI::onObjectPhysics));
+        button->setID("object-physics-button"_spr);
+
+        m_editButtonBar->m_buttonArray->addObject(button);
+        auto gm = GameManager::get();
+        m_editButtonBar->reloadItems(gm->getIntGameVariable(GameVar::EditorButtonsPerRow), gm->getIntGameVariable(GameVar::EditorButtonRows));
+    }
+
+    void onObjectPhysics(CCObject*) {
+        auto objects = this->getSelectedObjects();
+        if (!objects || objects->count() == 0) {
+            FLAlertLayer::create("Object Physics", "Select the <cy>objects</c> that should get physics first.", "OK")->show();
+            return;
+        }
+        if (auto popup = PhysicsPopup::create(this)) popup->show();
+    }
+};

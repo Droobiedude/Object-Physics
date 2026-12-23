@@ -1,0 +1,19 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "local.object-physics",
+	"name": "Object Physics",
+	"version": "v1.0.0",
+	"developer": "You",
+	"description": "Give editor objects gravity, bounces and player interactions using normal triggers.",
+	"resources": {
+		"sprites": [
+			"resources/*.png"
+		]
+	}
+}
