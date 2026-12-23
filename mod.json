@@ -8,7 +8,7 @@
 	},
 	"id": "local.object-physics",
 	"name": "Object Physics",
-	"version": "v1.0.0",
+	"version": "v1.0.2",
 	"developer": "You",
 	"description": "Give editor objects gravity, bounces and player interactions using normal triggers.",
 	"resources": {
