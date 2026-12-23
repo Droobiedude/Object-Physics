@@ -1,0 +1,62 @@
+name: Build Geode Mod
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+        - name: Windows
+          os: windows-latest
+        - name: macOS
+          os: macos-latest
+        - name: iOS
+          os: macos-latest
+          target: iOS
+        - name: Android32
+          os: ubuntu-latest
+          target: Android32
+        - name: Android64
+          os: ubuntu-latest
+          target: Android64
+
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the mod folder
+        id: find
+        shell: bash
+        run: |
+          if [ -f object-physics.zip ]; then unzip -qo object-physics.zip; fi
+          file=$(find . -name mod.json -not -path "./.git/*" | head -n 1)
+          if [ -z "$file" ]; then echo "mod.json was not uploaded"; exit 1; fi
+          echo "dir=$(dirname "$file")" >> "$GITHUB_OUTPUT"
+
+      - name: Build the mod
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          combine: true
+          path: ${{ steps.find.outputs.dir }}
+          target: ${{ matrix.config.target }}
+
+  package:
+    name: Package builds
+    runs-on: ubuntu-latest
+    needs: ['build']
+    if: ${{ !cancelled() }}
+
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Build Output
+          path: ${{ steps.build.outputs.build-output }}
