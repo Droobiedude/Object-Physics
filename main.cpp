@@ -1,5 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
+#include <Geode/ui/Button.hpp>
 #include <unordered_set>
 #include "PhysicsPopup.hpp"
 
@@ -196,6 +197,8 @@ class $modify(PhysicsEditorUI, EditorUI) {
         auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(PhysicsEditorUI::onObjectPhysics));
         button->setID("object-physics-button"_spr);
         button->setPosition({ 0.f, 0.f });
+        button->m_baseScale = 30.f / std::max(1.f, sprite->getScaledContentSize().width);
+        button->setScale(button->m_baseScale);
 
         auto menu = CCMenu::create();
         menu->setID("physics-menu"_spr);
@@ -208,29 +211,48 @@ class $modify(PhysicsEditorUI, EditorUI) {
         // once everything has been set up.
         Loader::get()->queueInMainThread([self = Ref<EditorUI>(this)] {
             static_cast<PhysicsEditorUI*>(self.data())->placePhysicsMenu();
+            // Shows that the mod is running, and which version.
+            Notification::create(fmt::format("Object Physics {} is on", Mod::get()->getVersion().toVString()), NotificationIcon::Info, 3.f)->show();
         });
         log::info("Added the Object Physics button");
         return true;
     }
 
-    // Just left of the copy / paste / edit buttons on the right side.
+    // Collects the area (in EditorUI coordinates) of every visible button.
+    void collectButtons(CCNode* node, CCNode* skip, std::vector<CCRect>& out) {
+        for (auto child : CCArrayExt<CCNode*>(node->getChildren())) {
+            if (child == skip || !child->isVisible() || child == m_editorLayer) continue;
+            if (typeinfo_cast<CCMenuItem*>(child) || typeinfo_cast<Button*>(child)) {
+                auto const box = child->boundingBox();
+                auto const lo = this->convertToNodeSpace(node->convertToWorldSpace({ box.getMinX(), box.getMinY() }));
+                auto const hi = this->convertToNodeSpace(node->convertToWorldSpace({ box.getMaxX(), box.getMaxY() }));
+                out.emplace_back(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y);
+            }
+            else this->collectButtons(child, skip, out);
+        }
+    }
+
+    // Finds an empty spot left of the copy / paste / edit buttons.
     void placePhysicsMenu() {
         auto menu = this->getChildByID("physics-menu"_spr);
         if (!menu) return;
         auto const win = CCDirector::get()->getWinSize();
-        CCPoint pos { win.width - 150.f, win.height - 70.f };
-        float left = win.width, top = 0.f;
-        for (CCNode* node : std::initializer_list<CCNode*> { m_copyPasteBtn, m_copyBtn, m_pasteBtn, m_editObjectBtn, m_deselectBtn }) {
-            if (!node || !node->getParent()) continue;
-            auto const at = this->convertToNodeSpace(node->getParent()->convertToWorldSpace(node->getPosition()));
-            left = std::min(left, at.x);
-            top = std::max(top, at.y);
+        std::vector<CCRect> taken;
+        this->collectButtons(this, menu, taken);
+
+        constexpr float SIZE = 36.f;
+        // Rows from top to bottom, then further and further to the left.
+        for (float x = win.width - 135.f; x > win.width / 2; x -= 10.f) {
+            for (float y = win.height - 60.f; y > 145.f; y -= 5.f) {
+                CCRect const spot(x - SIZE / 2, y - SIZE / 2, SIZE, SIZE);
+                bool const free = std::none_of(taken.begin(), taken.end(), [&](CCRect const& r) { return r.intersectsRect(spot); });
+                if (free) {
+                    menu->setPosition(CCPoint(x, y));
+                    return;
+                }
+            }
         }
-        // Only trust the result if it is somewhere sensible on the right half.
-        if (left > win.width / 2 && left < win.width && top > win.height / 3 && top < win.height) {
-            pos = CCPoint(left - 42.f, top);
-        }
-        menu->setPosition(pos);
+        menu->setPosition(CCPoint(win.width / 2, win.height / 2 + 60.f));
     }
 
     void showUI(bool show) {
